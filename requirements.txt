@@ -1,0 +1,10 @@
+numpy>=2.0,<3
+pandas>=2.2,<4
+scipy>=1.15,<2
+matplotlib>=3.9,<4
+scikit-learn>=1.6,<2
+implicit>=0.7.3,<0.8
+ipykernel>=6,<8
+nbconvert>=7,<8
+threadpoolctl>=3,<4
+certifi>=2025
