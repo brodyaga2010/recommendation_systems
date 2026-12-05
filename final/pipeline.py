@@ -113,16 +113,16 @@ def evaluate(period, retrieval, ranker, history, feature_history, known_users, t
         matched = np.where(np.arange(candidates.shape[1]) < previous_size[:, None], candidates, -1)
         fresh_popular = popular_candidates(retrieval.popular_order, seen, BASELINE_PER_SOURCE)
         candidate_lists = {
-            "Прежнее объединение": previous_union,
+            "Три генератора по 48": previous_union,
             "Популярность, полураспад 7 дней": fresh_popular,
-            "Новые, прежний лимит по каждому пользователю": matched,
-            f"Новые, до {CANDIDATE_BUDGET}": candidates,
+            "Шесть источников, тот же размер пула": matched,
+            f"Шесть источников, до {CANDIDATE_BUDGET}": candidates,
         }
         final_lists = {
-            "Прежний TopPopular": previous["popular"][:, :K],
-            "Свежий TopPopular": fresh_popular[:, :K],
+            "TopPopular на дату обучения": previous["popular"][:, :K],
+            "TopPopular с ежедневным обновлением": fresh_popular[:, :K],
             "Объединение до CatBoost": candidates[:, :K],
-            "Новый CatBoost": ranked,
+            "CatBoost": ranked,
         }
         cohorts = (("Все", np.ones(len(users), dtype=bool)), ("Известные", known_users[users]),
                    ("Холодные", ~known_users[users]))
