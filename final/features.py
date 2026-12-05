@@ -2,8 +2,9 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
-FEATURE_NAMES = [
-    "popular_score", "ials_score", "neural_score",
+from final.retrieval import SCORE_NAMES
+
+FEATURE_NAMES = SCORE_NAMES + [
     "user_reviews", "user_positive_rate", "user_mean_rating", "user_days_since_review",
     "item_reviews", "item_positive_rate", "item_mean_rating", "item_days_since_review", "item_reviews_90d",
     "category_positive_reviews", "category_positive_rate", "category_mean_rating",

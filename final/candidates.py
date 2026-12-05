@@ -112,6 +112,7 @@ class CandidateModels:
             events, shape, observed, catalog, seed, threads, neural_epochs,
         )
         self.threads = threads
+        self.cuda_items = None
         self.popular_order = catalog[np.lexsort((catalog, -self.popular[catalog]))]
         self.indices = {
             "ials": self._make_index(catalog, self.als_items[catalog]),
@@ -151,6 +152,46 @@ class CandidateModels:
         if needs_exact.any():
             top[needs_exact] = self._exact(name, users[needs_exact], seen[needs_exact], k)
         return top
+
+    def enable_cuda(self):
+        if not torch.cuda.is_available():
+            return False
+        self.cuda_items = {
+            "ials": torch.as_tensor(self.als_items.T.copy(), device="cuda"),
+            "neural": torch.as_tensor(
+                np.column_stack([self.ncf_items, self.ncf_bias]).T.copy(), device="cuda",
+            ),
+        }
+        self.cuda_unavailable = torch.as_tensor(~self.available, device="cuda")
+        return True
+
+    @torch.inference_mode()
+    def cuda_top_items(self, name, users, seen, k):
+        factors = self.als_users[users] if name == "ials" else np.column_stack(
+            [self.ncf_users[users], np.ones(len(users), dtype=np.float32)],
+        )
+        result = np.empty((len(users), k), dtype=np.int32)
+        for start in range(0, len(users), 128):
+            batch = slice(start, start + 128)
+            queries = torch.as_tensor(factors[batch], device="cuda")
+            scores = queries @ self.cuda_items[name]
+            scores[:, self.cuda_unavailable] = -torch.inf
+            row, col = seen[batch].nonzero()
+            scores[torch.as_tensor(row, device="cuda"), torch.as_tensor(col, device="cuda")] = -torch.inf
+            values, items = torch.topk(scores, k, dim=1)
+            items = items.masked_fill(torch.isneginf(values), -1)
+            result[batch] = items.cpu().numpy()
+        return result
+
+    def personalized(self, users, seen, k):
+        hot = np.flatnonzero(self.warm[users])
+        result = {name: np.full((len(users), k), -1, dtype=np.int32) for name in ("ials", "neural")}
+        if hot.size:
+            relevant_users, relevant_seen = users[hot], seen[hot]
+            search = self.cuda_top_items if self.cuda_items is not None else self._from_index
+            for name in result:
+                result[name][hot] = search(name, relevant_users, relevant_seen, k)
+        return result
 
     def recommend(self, users, seen, k):
         pool_size = k + int(np.diff(seen.indptr).max(initial=0))

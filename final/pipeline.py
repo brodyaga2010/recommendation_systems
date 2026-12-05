@@ -6,12 +6,13 @@ import pandas as pd
 from catboost import CatBoostRanker, Pool
 from scipy import sparse
 
-from final.candidates import GENERATORS, union_candidates
+from final.candidates import union_candidates
 from final.features import FEATURE_NAMES
+from final.retrieval import CANDIDATE_BUDGET, popular_candidates
 from ranking import ndcg_at_k, recall_at_k
 
 K = 20
-N_CANDIDATES = 48
+BASELINE_PER_SOURCE = 48
 BATCH_SIZE = 1024
 
 
@@ -23,12 +24,13 @@ def positive_matrix(events, users, n_items):
     )
 
 
-def candidate_features(models, feature_history, source, users):
-    groups, items = union_candidates(source, users)
-    candidate_users = users[groups]
-    source_scores = models.score_pairs(candidate_users, items)
-    features = feature_history.build(candidate_users, items, source_scores)
-    return groups, items, features
+def candidate_features(retrieval, feature_history, users, seen, day):
+    ranked, fusion, related = retrieval.retrieve(users, seen, day)
+    groups, positions = np.nonzero(ranked >= 0)
+    items = ranked[groups, positions]
+    source_scores = retrieval.score_pairs(users[groups], groups, items, fusion[groups, positions], related)
+    features = feature_history.build(users[groups], items, source_scores)
+    return ranked, groups, items, features
 
 
 def chronological_batches(period, history, feature_history, n_items, limit=None, seed=42):
@@ -48,12 +50,11 @@ def chronological_batches(period, history, feature_history, n_items, limit=None,
             yield day, batch, seen, truth[part]
 
 
-def collect_training(period, models, history, features, per_day):
+def collect_training(period, retrieval, history, features, per_day):
     features_parts, label_parts, group_parts = [], [], []
     offset = 0
-    for _, users, seen, truth in chronological_batches(period, history, features, features.n_items, per_day):
-        source = models.recommend(users, seen, N_CANDIDATES)
-        groups, items, x = candidate_features(models, features, source, users)
+    for day, users, seen, truth in chronological_batches(period, history, features, features.n_items, per_day):
+        _, groups, items, x = candidate_features(retrieval, features, users, seen, day)
         labels = np.asarray(truth[groups, items]).ravel()
         has_positive = np.bincount(groups, weights=labels, minlength=len(users)) > 0
         kept = has_positive[groups]
@@ -88,41 +89,67 @@ def estimate_overlap(models, period, history, users_limit=2000):
     day_users = period.loc[period.day.eq(day), "user"].unique()
     rng = np.random.default_rng(42)
     users = rng.choice(day_users, size=min(users_limit, len(day_users)), replace=False)
-    source = models.recommend(users, history.seen_before(users, day), N_CANDIDATES)
+    source = models.recommend(users, history.seen_before(users, day), BASELINE_PER_SOURCE)
     results = []
     for left, right in [("popular", "ials"), ("popular", "neural"), ("ials", "neural")]:
-        overlaps = [len(set(a).intersection(b) - {-1}) / N_CANDIDATES
+        overlaps = [len(set(a).intersection(b) - {-1}) / BASELINE_PER_SOURCE
                     for a, b in zip(source[left], source[right], strict=True)]
         results.append((left, right, np.mean(overlaps)))
-    return pd.DataFrame(results, columns=["Генератор 1", "Генератор 2", f"Overlap@{N_CANDIDATES}"])
+    return pd.DataFrame(results, columns=["Генератор 1", "Генератор 2", f"Overlap@{BASELINE_PER_SOURCE}"])
 
 
-def evaluate(period, models, ranker, history, feature_history, known_users, threads=5):
-    rows = []
-    for day, users, seen, truth in chronological_batches(
-        period, history, feature_history, feature_history.n_items,
-    ):
-        source = models.recommend(users, seen, N_CANDIDATES)
-        groups, items, x = candidate_features(models, feature_history, source, users)
+def evaluate(period, retrieval, ranker, history, feature_history, known_users, threads=5):
+    ranking_rows, retrieval_rows = [], []
+    for day, users, seen, truth in chronological_batches(period, history, feature_history, feature_history.n_items):
+        previous = retrieval.models.recommend(users, seen, BASELINE_PER_SOURCE)
+        previous_groups, previous_items = union_candidates(previous, users)
+        previous_size = np.bincount(previous_groups, minlength=len(users))
+        previous_union = ranked_by_group(previous_groups, previous_items, np.zeros(len(previous_items)),
+                                         len(users), BASELINE_PER_SOURCE * len(previous))
+
+        candidates, groups, items, x = candidate_features(retrieval, feature_history, users, seen, day)
         scores = ranker.predict(x, thread_count=threads)
         ranked = ranked_by_group(groups, items, scores, len(users), K)
-        union = ranked_by_group(groups, items, np.zeros(len(items)), len(users), N_CANDIDATES * len(GENERATORS))
-        for name, result in {**{name: source[name][:, :K] for name in GENERATORS}, "ranker": ranked}.items():
+        matched = np.where(np.arange(candidates.shape[1]) < previous_size[:, None], candidates, -1)
+        fresh_popular = popular_candidates(retrieval.popular_order, seen, BASELINE_PER_SOURCE)
+        candidate_lists = {
+            "Прежнее объединение": previous_union,
+            "Популярность, полураспад 7 дней": fresh_popular,
+            "Новые, прежний лимит по каждому пользователю": matched,
+            f"Новые, до {CANDIDATE_BUDGET}": candidates,
+        }
+        final_lists = {
+            "Прежний TopPopular": previous["popular"][:, :K],
+            "Свежий TopPopular": fresh_popular[:, :K],
+            "Объединение до CatBoost": candidates[:, :K],
+            "Новый CatBoost": ranked,
+        }
+        cohorts = (("Все", np.ones(len(users), dtype=bool)), ("Известные", known_users[users]),
+                   ("Холодные", ~known_users[users]))
+        for name, result in candidate_lists.items():
+            recall = recall_at_k(truth, result)
+            counts = (result >= 0).sum(axis=1)
+            for cohort, mask in cohorts:
+                retrieval_rows.append([name, cohort, mask.sum(), recall[mask].sum(), counts[mask].sum()])
+        for name, result in final_lists.items():
             ndcg = ndcg_at_k(truth, result)
             recall = recall_at_k(truth, result)
-            retrieval = recall_at_k(truth, union if name == "ranker" else source[name])
-            for cohort, mask in (("Все", np.ones(len(users), dtype=bool)),
-                                 ("Известные", known_users[users]), ("Холодные", ~known_users[users])):
-                rows.append([day, name, cohort, mask.sum(), ndcg[mask].sum(),
-                             recall[mask].sum(), retrieval[mask].sum()])
-    columns = ["day", "Модель", "Пользователи", "n", "NDCG@20", "Recall@20", "Recall кандидатов"]
-    totals = pd.DataFrame(rows, columns=columns).groupby(["Модель", "Пользователи"]).sum().drop(columns="day")
-    metrics = ["NDCG@20", "Recall@20", "Recall кандидатов"]
-    totals[metrics] = totals[metrics].div(totals.n, axis=0)
-    return totals
+            for cohort, mask in cohorts:
+                ranking_rows.append([name, cohort, mask.sum(), ndcg[mask].sum(), recall[mask].sum()])
+
+    def aggregate(rows, metrics):
+        columns = ["Метод", "Пользователи", "n", *metrics]
+        totals = pd.DataFrame(rows, columns=columns).groupby(["Метод", "Пользователи"], sort=False).sum()
+        totals[metrics] = totals[metrics].div(totals.n, axis=0)
+        return totals
+
+    return (
+        aggregate(retrieval_rows, ["Recall кандидатов", "Кандидатов на пользователя-день"]),
+        aggregate(ranking_rows, ["NDCG@20", "Recall@20"]),
+    )
 
 
-def export_recommendations(models, ranker, history, feature_history, user_ids, item_ids, cutoff,
+def export_recommendations(retrieval, ranker, history, feature_history, user_ids, item_ids, cutoff,
                            destination, threads=5):
     feature_history.advance(cutoff)
     diversity = np.zeros(K - 1)
@@ -136,8 +163,7 @@ def export_recommendations(models, ranker, history, feature_history, user_ids, i
             for start in range(0, len(user_ids), BATCH_SIZE):
                 users = np.arange(start, min(start + BATCH_SIZE, len(user_ids)), dtype=np.int32)
                 seen = history.seen_before(users, cutoff)
-                source = models.recommend(users, seen, N_CANDIDATES)
-                groups, items, x = candidate_features(models, feature_history, source, users)
+                _, groups, items, x = candidate_features(retrieval, feature_history, users, seen, cutoff)
                 scores = ranker.predict(x, thread_count=threads)
                 ranked = ranked_by_group(groups, items, scores, len(users), K)
                 assert np.all(ranked >= 0)
