@@ -1,0 +1,3 @@
+-r ../requirements.txt
+catboost>=1.2.10,<2
+usearch>=2.26.6,<3
